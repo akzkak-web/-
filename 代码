@@ -1,0 +1,168 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <Wire.h>
+#include <Adafruit_SGP30.h> // 库管理器安装：Adafruit SGP30 Sensor
+#include <EEPROM.h>
+
+// =============【用户配置区】============
+const char* AP_SSID = "BedBreeze_Setup"; // 配网AP名称
+const int FAN_PIN = D1;                 // 风扇控制引脚（接MOS管栅极）
+const int CO2_THRESHOLD_DEFAULT = 1000; // eCO₂触发阈值(ppm)
+const unsigned long SAFETY_TIMEOUT = 5400000; // 90分钟自动停机
+// ======================================
+
+ESP8266WebServer server(80);
+Adafruit_SGP30 sgp;
+bool fanState = false;
+unsigned long fanStartTime = 0;
+int co2Threshold = CO2_THRESHOLD_DEFAULT;
+float tvoc, eCO2;
+String htmlResponse = "";
+
+// EEPROM 地址：阈值(0-1), 校验位(2)
+void saveThresholdToEEPROM(int val) {
+  EEPROM.write(0, highByte(val));
+  EEPROM.write(1, lowByte(val));
+  EEPROM.write(2, 0xA5); // 校验标记
+  EEPROM.commit();
+}
+int loadThresholdFromEEPROM() {
+  if (EEPROM.read(2) == 0xA5) {
+    return (EEPROM.read(0) << 8) | EEPROM.read(1);
+  }
+  return CO2_THRESHOLD_DEFAULT;
+}
+
+void readSensors() {
+  if (sgp.IAQmeasure()) {
+    eCO2 = sgp.eCO2;
+    tvoc = sgp.TVOC;
+  } else {
+    eCO2 = -1; // 传感器故障标记
+    tvoc = -1;
+  }
+}
+
+void controlFan() {
+  // 传感器故障/浓度达标 → 关闭风扇
+  if (eCO2 <= 0 || eCO2 < co2Threshold) {
+    if (fanState) {
+      digitalWrite(FAN_PIN, LOW);
+      fanState = false;
+    }
+    return;
+  }
+  
+  // 浓度超标且未运行 → 启动
+  if (!fanState) {
+    digitalWrite(FAN_PIN, HIGH);
+    fanState = true;
+    fanStartTime = millis();
+    return;
+  }
+  
+  // 运行中检查超时
+  if (fanState && (millis() - fanStartTime > SAFETY_TIMEOUT)) {
+    digitalWrite(FAN_PIN, LOW);
+    fanState = false;
+    // 可扩展：串口输出超时日志（调试用）
+  }
+}
+
+String getWebPage() {
+  String status = (eCO2 > 0) ? "正常" : "<span style='color:red'>传感器异常</span>";
+  String fanStr = fanState ? "<span style='color:green'>● 运行中 (" + String((millis()-fanStartTime)/60000) + "分)</span>" : "<span style='color:gray'>○ 已停止</span>";
+  
+  return R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head><meta name='viewport' content='width=device-width'>
+<title>BedBreeze CO₂通风</title>
+<style>body{font-family:Arial;padding:15px;background:#f5f5f5}
+.card{background:white;border-radius:10px;padding:20px;margin:15px 0;box-shadow:0 2px 5px #ccc}
+h1{color:#1a73e8;text-align:center}
+.status{font-size:1.2em;margin:10px 0}
+.btn{background:#1a73e8;color:white;border:none;padding:10px 20px;border-radius:5px;font-size:1.1em;margin:5px;cursor:pointer}
+.btn:active{background:#0d47a1}
+input{padding:8px;margin:5px;width:100px}
+</style></head>
+<body>
+<h1>🛏️ BedBreeze 通风系统</h1>
+<div class='card'>
+  <div class='status'><b>当前状态:</b> )rawliteral" + status + R"rawliteral(</div>
+  <div class='status'><b>eCO₂浓度:</b> )rawliteral" + String(eCO2>0 ? String(eCO2)+" ppm" : "N/A") + R"rawliteral(</div>
+  <div class='status'><b>TVOC:</b> )rawliteral" + String(tvoc>0 ? String(tvoc)+" ppb" : "N/A") + R"rawliteral(</div>
+  <div class='status'><b>风扇:</b> )rawliteral" + fanStr + R"rawliteral(</div>
+</div>
+<div class='card'>
+  <form action='/set' method='get'>
+    <label>触发阈值(ppm): <input type='number' name='th' value=')rawliteral" + String(co2Threshold) + R"rawliteral(' min='400' max='2000'></label>
+    <button class='btn' type='submit'>💾 保存</button>
+  </form>
+  <div style='margin-top:15px'>
+    <a href='/stop'><button class='btn' style='background:#d32f2f'>🛑 紧急停止</button></a>
+    <a href='/'><button class='btn'>🔄 刷新</button></a>
+  </div>
+</div>
+<div class='card' style='border-left:4px solid #ff9800;padding-left:15px'>
+⚠️ <b>安全声明</b><br>
+• 本设备使用SGP30估算eCO₂，<b>非医疗级测量</b>，仅作环境舒适度参考<br>
+• 风扇运行超90分钟自动停机，急停按钮物理断电更安全（建议硬件加装）<br>
+• 严禁用于医疗隔离、呼吸辅助等场景 | 项目开源地址：github.com/akzkak-web
+</div>
+</body></html>
+)rawliteral";
+}
+
+void setup() {
+  pinMode(FAN_PIN, OUTPUT);
+  digitalWrite(FAN_PIN, LOW);
+  Serial.begin(115200);
+  Wire.begin();
+  
+  // 初始化EEPROM与阈值
+  EEPROM.begin(512);
+  co2Threshold = loadThresholdFromEEPROM();
+  
+  // 初始化SGP30
+  if (!sgp.begin()) {
+    Serial.println("SGP30 未检测到！请检查I2C接线");
+    // 进入AP配网模式仍可配置，但传感器状态显示异常
+  } else {
+    sgp.setIAQBaseline(0x8E68, 0x8F4D); // 可选：加载上次保存的基线（需额外逻辑）
+    delay(1500); // SGP30 预热
+  }
+  
+  // 启动AP配网（简化：固定AP，用户连入后配置WiFi）
+  WiFi.softAP(AP_SSID);
+  IPAddress ip = WiFi.softAPIP();
+  Serial.print("AP模式启动，请连接WiFi: "); Serial.println(AP_SSID);
+  Serial.print("访问配置页: http://"); Serial.println(ip);
+  
+  // Web路由
+  server.on("/", []() { server.send(200, "text/html", getWebPage()); });
+  server.on("/set", []() {
+    if (server.hasArg("th")) {
+      co2Threshold = server.arg("th").toInt();
+      if (co2Threshold < 400) co2Threshold = 400;
+      if (co2Threshold > 2000) co2Threshold = 2000;
+      saveThresholdToEEPROM(co2Threshold);
+    }
+    server.sendHeader("Location", "/", true);
+    server.send(302, "text/plain", "");
+  });
+  server.on("/stop", []() {
+    digitalWrite(FAN_PIN, LOW);
+    fanState = false;
+    server.sendHeader("Location", "/", true);
+    server.send(302, "text/plain", "");
+  });
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+  readSensors();
+  controlFan();
+  delay(2000); // SGP30要求测量间隔≥1秒
+}
